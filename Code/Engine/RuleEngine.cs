@@ -1,6 +1,12 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Autodesk.Revit.DB;
+using Autodesk.Revit.DB.Mechanical;
+using Autodesk.Revit.DB.Plumbing;
+using Autodesk.Revit.UI;
+using ClashAvoidancePlugin.Logging;
+using ClashAvoidancePlugin.UI;
 
 namespace ClashAvoidancePlugin.Engine
 {
@@ -12,72 +18,100 @@ namespace ClashAvoidancePlugin.Engine
         public OntologyRule Rule { get; set; }
         public ElementId ElementId { get; set; }
         public string ElementDescription { get; set; }
-        public string ViolationDetail { get; set; }  // computed detail (e.g. "Wall height 3200mm exceeds limit 2800mm")
+        public string ViolationDetail { get; set; }
     }
 
     /// <summary>
     /// Core rule evaluation engine.
     ///
-    /// Architecture:
-    ///   1. Retrieve the modified element and its category/type from the Revit API.
-    ///   2. Use cached element-to-rule mappings to identify applicable rules.
-    ///   3. Query element parameters and evaluate constraint conditions.
-    ///   4. Return violations to the event handler for prompt display.
+    /// Nine rules implemented across three disciplines and model management:
     ///
-    /// Four rules are implemented in this version:
-    ///   Rule 1 — Tutorial accessibility      (session-level, not element-level)
-    ///   Rule 2 — Linked model pin status     (LinkedModel → isPinned)
-    ///   Rule 3 — Interior wall height        (Rule_A02_InteriorWallHeight)
-    ///   Rule 4 — Dimensional threshold       (generic shared-parameter check)
+    ///   Model management:
+    ///     Rule_LinkedModelsPinned         — linked models must remain pinned
+    ///     Rule_ModelSynchronization       — hourly sync for workshared models
+    ///
+    ///   Architectural:
+    ///     Rule_A02_InteriorWallHeight      — wall height vs ceiling threshold minus MEP clearance
+    ///     Rule_CeilingSpaceMEPCompliance   — ceiling height meets MEP coordination clearance
+    ///     Rule_MEPSpaceRequirements        — rooms and MEP spaces carry coordination clearance parameter
+    ///
+    ///   Structural:
+    ///     Rule_StructuralOpenings          — shaft/duct opening dimensions match MEP specification
+    ///     Rule_DimensionalThreshold        — generic project-defined dimensional threshold
+    ///
+    ///   MEP:
+    ///     Rule_MEPInsulation               — insulation thickness meets specification
+    ///     Rule_HVACFireProtectionCoPresence — HVAC levels also contain fire protection elements
     /// </summary>
     public class RuleEngine
     {
         // ------------------------------------------------------------------ //
         //  Shared parameter names (defined in SharedParameters.txt)
         // ------------------------------------------------------------------ //
-        // Set by the BIM manager per project via shared parameters
-        private const string ParamCeilingHeightThreshold = "CA_CeilingHeightThreshold";
-        private const string ParamMEPClearance           = "CA_MEPClearance";
-        private const string ParamDimensionalThreshold   = "CA_DimensionalThreshold";
+        private const string ParamCeilingHeightThreshold  = "CA_CeilingHeightThreshold";
+        private const string ParamMEPClearance            = "CA_MEPClearance";
+        private const string ParamDimensionalThreshold    = "CA_DimensionalThreshold";
+        private const string ParamRequiredOpeningWidth    = "CA_RequiredOpeningWidth";
+        private const string ParamRequiredOpeningHeight   = "CA_RequiredOpeningHeight";
+        private const string ParamInsulationThickness     = "CA_InsulationThickness";
+        private const string ParamSyncIntervalMinutes     = "CA_SyncIntervalMinutes";
 
-        // Default fallback values (millimetres) used if shared parameters are absent
-        private const double DefaultCeilingHeightMm = 2700.0;  // ~8'-10"
-        private const double DefaultMEPClearanceMm  = 300.0;   // 300 mm above ceiling line
+        // Default fallback values (millimetres)
+        private const double DefaultCeilingHeightMm   = 2700.0;
+        private const double DefaultMEPClearanceMm    = 300.0;
+        private const double DefaultSyncIntervalMin   = 60.0;
+        private const double OpeningToleranceMm       = 5.0;
 
-        // Revit internal unit is decimal feet; convert mm → feet
+        // Revit internal unit is decimal feet
         private static double MmToFeet(double mm) => mm / 304.8;
+        private static double FeetToMm(double ft)  => ft * 304.8;
+
+        // Last recorded sync time (session-level)
+        private static DateTime _lastSyncTime = DateTime.Now;
+
+        public static void RecordSyncTime() => _lastSyncTime = DateTime.Now;
 
         // ------------------------------------------------------------------ //
         //  Element-to-rule cache
-        // Built once; maps Revit BuiltInCategory to list of rule fragment IDs
         // ------------------------------------------------------------------ //
         private static readonly Dictionary<BuiltInCategory, List<string>> CategoryRuleMap
             = new Dictionary<BuiltInCategory, List<string>>
         {
-            // Walls → interior wall height rule + dimensional threshold
+            { BuiltInCategory.OST_RvtLinks,
+                new List<string> { "Rule_LinkedModelsPinned" } },
+
             { BuiltInCategory.OST_Walls,
                 new List<string>
                 {
                     "Rule_A02_InteriorWallHeight",
-                    "Rule_DimensionalThreshold"   // generic threshold rule
+                    "Rule_DimensionalThreshold"
                 }
             },
-            // RVT links → linked model pin rule
-            { BuiltInCategory.OST_RvtLinks,
-                new List<string> { "Rule_LinkedModelsPinned" }
-            },
+            { BuiltInCategory.OST_Ceilings,
+                new List<string> { "Rule_CeilingSpaceMEPCompliance" } },
+
+            { BuiltInCategory.OST_Rooms,
+                new List<string> { "Rule_MEPSpaceRequirements" } },
+
+            { BuiltInCategory.OST_MEPSpaces,
+                new List<string> { "Rule_MEPSpaceRequirements" } },
+
+            { BuiltInCategory.OST_ShaftOpening,
+                new List<string> { "Rule_StructuralOpenings" } },
+
+            { BuiltInCategory.OST_DuctInsulations,
+                new List<string> { "Rule_MEPInsulation" } },
+
+            { BuiltInCategory.OST_PipeInsulations,
+                new List<string> { "Rule_MEPInsulation" } },
         };
 
         // ------------------------------------------------------------------ //
-        //  Public entry point
+        //  Public entry points
         // ------------------------------------------------------------------ //
 
         /// <summary>
         /// Evaluates all applicable rules for the given set of modified element IDs.
-        /// Returns a list of violations to be presented to the designer.
-        ///
-        /// Evaluation is incremental: only modified elements and their associated
-        /// rules are checked, preserving sub-100 ms latency targets.
         /// </summary>
         public List<RuleViolation> EvaluateElements(
             Document doc,
@@ -89,11 +123,9 @@ namespace ClashAvoidancePlugin.Engine
             foreach (ElementId eid in modifiedIds)
             {
                 if (eid == null || eid == ElementId.InvalidElementId) continue;
-
                 Element elem = doc.GetElement(eid);
                 if (elem == null) continue;
 
-                // Identify applicable rules via the category cache
                 List<string> applicableRuleIds = GetApplicableRuleIds(elem);
                 if (applicableRuleIds.Count == 0) continue;
 
@@ -112,8 +144,23 @@ namespace ClashAvoidancePlugin.Engine
         }
 
         /// <summary>
-        /// Evaluates all linked-model pin rules across the entire document.
-        /// Called on DocumentSynchronizing and DocumentSaved events.
+        /// Evaluates document-level rules: linked model pin status, sync frequency,
+        /// and HVAC/fire protection co-presence. Called on save and sync events.
+        /// </summary>
+        public List<RuleViolation> EvaluateDocumentLevel(Document doc, bool isSyncEvent)
+        {
+            var violations = new List<RuleViolation>();
+            if (doc == null) return violations;
+
+            violations.AddRange(EvaluateLinkedModels(doc));
+            violations.AddRange(CheckSyncFrequency(doc, isSyncEvent));
+            violations.AddRange(CheckHVACFireProtectionCoPresence(doc));
+
+            return violations;
+        }
+
+        /// <summary>
+        /// Evaluates linked model pin status across the entire document.
         /// </summary>
         public List<RuleViolation> EvaluateLinkedModels(Document doc)
         {
@@ -146,14 +193,26 @@ namespace ClashAvoidancePlugin.Engine
         {
             switch (rule.Id)
             {
-                case "Rule_A02_InteriorWallHeight":
-                    return CheckInteriorWallHeight(doc, elem, rule);
-
                 case "Rule_LinkedModelsPinned":
                     return CheckLinkedModelPinned(elem, rule);
 
+                case "Rule_A02_InteriorWallHeight":
+                    return CheckInteriorWallHeight(doc, elem, rule);
+
+                case "Rule_CeilingSpaceMEPCompliance":
+                    return CheckCeilingSpaceMEPCompliance(doc, elem, rule);
+
+                case "Rule_MEPSpaceRequirements":
+                    return CheckMEPSpaceRequirements(elem, rule);
+
+                case "Rule_StructuralOpenings":
+                    return CheckStructuralOpenings(doc, elem, rule);
+
                 case "Rule_DimensionalThreshold":
                     return CheckDimensionalThreshold(elem, rule);
+
+                case "Rule_MEPInsulation":
+                    return CheckMEPInsulation(doc, elem, rule);
 
                 default:
                     return null;
@@ -161,98 +220,14 @@ namespace ClashAvoidancePlugin.Engine
         }
 
         // ------------------------------------------------------------------ //
-        //  Rule implementations
+        //  Rule 1: Linked models must be pinned
         // ------------------------------------------------------------------ //
-
-        /// <summary>
-        /// Rule A02 — Interior Wall Height Constraint (OWL individual: Rule_A02_InteriorWallHeight)
-        ///
-        /// Condition : Element is an interior wall being created or modified.
-        /// Constraint: Wall height must not exceed (CeilingHeightThreshold − MEPClearance).
-        /// Rationale : Walls penetrating ceiling plenums cause hard clashes with HVAC ductwork.
-        ///
-        /// Parameter sources (in priority order):
-        ///   1. Shared parameters CA_CeilingHeightThreshold and CA_MEPClearance on the wall.
-        ///   2. Project Information shared parameters (project-wide defaults).
-        ///   3. Built-in fallback constants.
-        /// </summary>
-        private RuleViolation CheckInteriorWallHeight(
-            Document doc, Element elem, OntologyRule rule)
-        {
-            // Only process Wall elements
-            if (!(elem is Wall wall)) return null;
-
-            // Filter: interior walls only (not exterior/curtain wall)
-            WallType wallType = wall.WallType;
-            if (wallType == null) return null;
-
-            WallKind kind = wallType.Kind;
-            if (kind == WallKind.Curtain || kind == WallKind.Stacked)
-                return null;
-
-            // Attempt to determine if interior via function parameter
-            Parameter functionParam = wallType.get_Parameter(
-                BuiltInParameter.FUNCTION_PARAM);
-            if (functionParam != null)
-            {
-                // WallFunction: 0=Interior, 1=Exterior, 2=Foundation, 3=Retaining, 4=Soffit, 5=CoreShaft
-                int function = functionParam.AsInteger();
-                if (function != 0) return null;  // Not interior
-            }
-
-            // Get wall height (unconnected height) in feet
-            Parameter heightParam = elem.get_Parameter(
-                BuiltInParameter.WALL_USER_HEIGHT_PARAM);
-            if (heightParam == null || heightParam.StorageType != StorageType.Double)
-                return null;
-
-            double wallHeightFt = heightParam.AsDouble();
-
-            // Resolve threshold values (shared parameter → project info → default)
-            double ceilingHeightMm = ResolveDoubleParameter(
-                elem, doc, ParamCeilingHeightThreshold, DefaultCeilingHeightMm);
-            double mepClearanceMm = ResolveDoubleParameter(
-                elem, doc, ParamMEPClearance, DefaultMEPClearanceMm);
-
-            double maxAllowedMm  = ceilingHeightMm - mepClearanceMm;
-            double maxAllowedFt  = MmToFeet(maxAllowedMm);
-            double wallHeightMm  = wallHeightFt / MmToFeet(1.0);
-
-            if (wallHeightFt > maxAllowedFt)
-            {
-                return new RuleViolation
-                {
-                    Rule = rule,
-                    ElementId = elem.Id,
-                    ElementDescription = $"Wall '{GetElementName(elem)}' (ID {elem.Id.IntegerValue})",
-                    ViolationDetail =
-                        $"Wall height {wallHeightMm:F0} mm exceeds the maximum allowed " +
-                        $"{maxAllowedMm:F0} mm " +
-                        $"(ceiling threshold {ceilingHeightMm:F0} mm − MEP clearance {mepClearanceMm:F0} mm)."
-                };
-            }
-
-            return null;
-        }
-
-        /// <summary>
-        /// Rule — Linked Models Must Be Pinned (OWL individual: Rule_LinkedModelsPinned)
-        ///
-        /// Condition : A linked RVT model is loaded in the project.
-        /// Constraint: All linked models must remain pinned.
-        /// Rationale : Unpinned linked models can shift position, creating false clashes
-        ///             or obscuring real coordination issues.
-        /// </summary>
         private RuleViolation CheckLinkedModelPinned(Element elem, OntologyRule rule)
         {
-            // Check Pinned property via the element's built-in parameter
             Parameter pinnedParam = elem.get_Parameter(BuiltInParameter.ELEM_IS_PINNED);
-
-            bool isPinned = false;
-            if (pinnedParam != null && pinnedParam.StorageType == StorageType.Integer)
-                isPinned = pinnedParam.AsInteger() == 1;
-            else
-                isPinned = elem.Pinned; // fallback to property
+            bool isPinned = (pinnedParam != null && pinnedParam.StorageType == StorageType.Integer)
+                ? pinnedParam.AsInteger() == 1
+                : elem.Pinned;
 
             if (!isPinned)
             {
@@ -268,47 +243,211 @@ namespace ClashAvoidancePlugin.Engine
                         "generate false or misleading clash results."
                 };
             }
-
             return null;
         }
 
-        /// <summary>
-        /// Rule — Dimensional Threshold (generic extensible rule via shared parameters)
-        ///
-        /// Condition : Any element with a CA_DimensionalThreshold shared parameter.
-        /// Constraint: The element's relevant dimension must not exceed the threshold.
-        /// Rationale : Enforces project-specific dimensional agreements from the BIM
-        ///             Execution Plan without requiring code changes.
-        ///
-        /// The BIM manager populates CA_DimensionalThreshold on element types or
-        /// instances. The rule checks the element's Unconnected Height (walls),
-        /// Height (generic), or Width parameter against this threshold.
-        /// </summary>
+        // ------------------------------------------------------------------ //
+        //  Rule 2: Model synchronization frequency
+        // ------------------------------------------------------------------ //
+        private List<RuleViolation> CheckSyncFrequency(Document doc, bool isSyncEvent)
+        {
+            var violations = new List<RuleViolation>();
+
+            if (!doc.IsWorkshared) return violations;
+
+            if (isSyncEvent)
+            {
+                RecordSyncTime();
+                return violations;
+            }
+
+            if (!OntologyLoader.Rules.TryGetValue(
+                "Rule_ModelSynchronization", out OntologyRule rule))
+                return violations;
+
+            double intervalMinutes = DefaultSyncIntervalMin;
+            try
+            {
+                Parameter p = doc.ProjectInformation?.LookupParameter(ParamSyncIntervalMinutes);
+                if (p != null && p.StorageType == StorageType.Double && p.AsDouble() > 0)
+                    intervalMinutes = p.AsDouble();
+            }
+            catch { }
+
+            double minutesSinceSync = (DateTime.Now - _lastSyncTime).TotalMinutes;
+
+            if (minutesSinceSync > intervalMinutes)
+            {
+                violations.Add(new RuleViolation
+                {
+                    Rule = rule,
+                    ElementId = ElementId.InvalidElementId,
+                    ElementDescription = "Central model synchronization",
+                    ViolationDetail =
+                        $"The model has not been synchronized with the central model for " +
+                        $"{minutesSinceSync:F0} minutes (project interval: {intervalMinutes:F0} minutes). " +
+                        "Synchronize to reduce divergence between discipline models."
+                });
+            }
+
+            return violations;
+        }
+
+        // ------------------------------------------------------------------ //
+        //  Rule 3: Interior wall height constraint (Rule A02)
+        // ------------------------------------------------------------------ //
+        private RuleViolation CheckInteriorWallHeight(
+            Document doc, Element elem, OntologyRule rule)
+        {
+            if (!(elem is Wall wall)) return null;
+
+            WallType wallType = wall.WallType;
+            if (wallType == null) return null;
+
+            WallKind kind = wallType.Kind;
+            if (kind == WallKind.Curtain || kind == WallKind.Stacked) return null;
+
+            Parameter functionParam = wallType.get_Parameter(BuiltInParameter.FUNCTION_PARAM);
+            if (functionParam != null && functionParam.AsInteger() != 0) return null;
+
+            Parameter heightParam = elem.get_Parameter(BuiltInParameter.WALL_USER_HEIGHT_PARAM);
+            if (heightParam == null || heightParam.StorageType != StorageType.Double) return null;
+
+            double wallHeightFt = heightParam.AsDouble();
+
+            double ceilingHeightMm = ResolveDoubleParameter(elem, doc, ParamCeilingHeightThreshold, DefaultCeilingHeightMm);
+            double mepClearanceMm  = ResolveDoubleParameter(elem, doc, ParamMEPClearance, DefaultMEPClearanceMm);
+
+            double maxAllowedMm = ceilingHeightMm - mepClearanceMm;
+            double wallHeightMm = FeetToMm(wallHeightFt);
+
+            if (wallHeightMm > maxAllowedMm)
+            {
+                return new RuleViolation
+                {
+                    Rule = rule,
+                    ElementId = elem.Id,
+                    ElementDescription = $"Wall '{GetElementName(elem)}' (ID {elem.Id.IntegerValue})",
+                    ViolationDetail =
+                        $"Wall height {wallHeightMm:F0} mm exceeds the maximum allowed " +
+                        $"{maxAllowedMm:F0} mm " +
+                        $"(ceiling threshold {ceilingHeightMm:F0} mm minus MEP clearance {mepClearanceMm:F0} mm)."
+                };
+            }
+            return null;
+        }
+
+        // ------------------------------------------------------------------ //
+        //  Rule 4: Ceiling space MEP compliance
+        // ------------------------------------------------------------------ //
+        private RuleViolation CheckCeilingSpaceMEPCompliance(
+            Document doc, Element elem, OntologyRule rule)
+        {
+            Parameter heightParam = elem.get_Parameter(BuiltInParameter.CEILING_HEIGHTABOVELEVEL_PARAM);
+            if (heightParam == null || heightParam.StorageType != StorageType.Double) return null;
+
+            double ceilingHeightFt = heightParam.AsDouble();
+            double ceilingHeightMm = FeetToMm(ceilingHeightFt);
+
+            double requiredMm = ResolveDoubleParameter(elem, doc, ParamCeilingHeightThreshold, DefaultCeilingHeightMm);
+
+            if (ceilingHeightMm < requiredMm)
+            {
+                return new RuleViolation
+                {
+                    Rule = rule,
+                    ElementId = elem.Id,
+                    ElementDescription = $"Ceiling '{GetElementName(elem)}' (ID {elem.Id.IntegerValue})",
+                    ViolationDetail =
+                        $"Ceiling height {ceilingHeightMm:F0} mm is below the MEP coordination " +
+                        $"clearance of {requiredMm:F0} mm defined in the BIM Execution Plan."
+                };
+            }
+            return null;
+        }
+
+        // ------------------------------------------------------------------ //
+        //  Rule 5: MEP space requirements (parameter presence check)
+        // ------------------------------------------------------------------ //
+        private RuleViolation CheckMEPSpaceRequirements(Element elem, OntologyRule rule)
+        {
+            Parameter p = elem.LookupParameter(ParamCeilingHeightThreshold);
+            bool populated = (p != null &&
+                              p.StorageType == StorageType.Double &&
+                              p.AsDouble() > 0);
+
+            if (!populated)
+            {
+                return new RuleViolation
+                {
+                    Rule = rule,
+                    ElementId = elem.Id,
+                    ElementDescription = $"Space '{GetElementName(elem)}' (ID {elem.Id.IntegerValue})",
+                    ViolationDetail =
+                        $"Shared parameter '{ParamCeilingHeightThreshold}' is not populated on this " +
+                        "room or MEP space. MEP coordination clearance requirements should be " +
+                        "recorded before modelling proceeds."
+                };
+            }
+            return null;
+        }
+
+        // ------------------------------------------------------------------ //
+        //  Rule 6: Structural openings match MEP specification
+        // ------------------------------------------------------------------ //
+        private RuleViolation CheckStructuralOpenings(
+            Document doc, Element elem, OntologyRule rule)
+        {
+            double requiredWidthMm  = ResolveDoubleParameter(elem, doc, ParamRequiredOpeningWidth, 0);
+            double requiredHeightMm = ResolveDoubleParameter(elem, doc, ParamRequiredOpeningHeight, 0);
+
+            if (requiredWidthMm <= 0 || requiredHeightMm <= 0) return null;
+
+            Parameter widthParam  = elem.get_Parameter(BuiltInParameter.GENERIC_WIDTH);
+            Parameter heightParam = elem.get_Parameter(BuiltInParameter.GENERIC_HEIGHT);
+
+            if (widthParam == null || heightParam == null) return null;
+
+            double actualWidthMm  = FeetToMm(widthParam.AsDouble());
+            double actualHeightMm = FeetToMm(heightParam.AsDouble());
+
+            bool widthOk  = Math.Abs(actualWidthMm  - requiredWidthMm)  <= OpeningToleranceMm;
+            bool heightOk = Math.Abs(actualHeightMm - requiredHeightMm) <= OpeningToleranceMm;
+
+            if (!widthOk || !heightOk)
+            {
+                return new RuleViolation
+                {
+                    Rule = rule,
+                    ElementId = elem.Id,
+                    ElementDescription = $"Opening '{GetElementName(elem)}' (ID {elem.Id.IntegerValue})",
+                    ViolationDetail =
+                        $"Opening dimensions ({actualWidthMm:F0} x {actualHeightMm:F0} mm) " +
+                        $"do not match MEP specification ({requiredWidthMm:F0} x {requiredHeightMm:F0} mm) " +
+                        $"within the agreed tolerance of {OpeningToleranceMm:F0} mm."
+                };
+            }
+            return null;
+        }
+
+        // ------------------------------------------------------------------ //
+        //  Rule 7: Dimensional threshold (generic)
+        // ------------------------------------------------------------------ //
         private RuleViolation CheckDimensionalThreshold(Element elem, OntologyRule rule)
         {
-            // Only applies if the shared parameter exists on this element
             Parameter thresholdParam = elem.LookupParameter(ParamDimensionalThreshold);
-            if (thresholdParam == null ||
-                thresholdParam.StorageType != StorageType.Double) return null;
+            if (thresholdParam == null || thresholdParam.StorageType != StorageType.Double) return null;
 
-            double thresholdMm = thresholdParam.AsDouble() * 304.8; // stored as feet
+            double thresholdMm = FeetToMm(thresholdParam.AsDouble());
             if (thresholdMm <= 0) return null;
-
-            // Try to find a dimension to check (unconnected height, then height, then width)
-            double? dimensionMm = null;
-            string dimensionName = "";
 
             Parameter heightP = elem.get_Parameter(BuiltInParameter.WALL_USER_HEIGHT_PARAM)
                              ?? elem.get_Parameter(BuiltInParameter.INSTANCE_HEIGHT_PARAM);
-            if (heightP != null && heightP.StorageType == StorageType.Double)
-            {
-                dimensionMm  = heightP.AsDouble() * 304.8;
-                dimensionName = "Height";
-            }
+            if (heightP == null || heightP.StorageType != StorageType.Double) return null;
 
-            if (dimensionMm == null) return null;
+            double dimensionMm = FeetToMm(heightP.AsDouble());
 
-            if (dimensionMm.Value > thresholdMm)
+            if (dimensionMm > thresholdMm)
             {
                 return new RuleViolation
                 {
@@ -316,12 +455,120 @@ namespace ClashAvoidancePlugin.Engine
                     ElementId = elem.Id,
                     ElementDescription = $"Element '{GetElementName(elem)}' (ID {elem.Id.IntegerValue})",
                     ViolationDetail =
-                        $"{dimensionName} {dimensionMm.Value:F0} mm exceeds the project threshold " +
+                        $"Height {dimensionMm:F0} mm exceeds the project threshold " +
                         $"{thresholdMm:F0} mm defined in shared parameter '{ParamDimensionalThreshold}'."
                 };
             }
-
             return null;
+        }
+
+        // ------------------------------------------------------------------ //
+        //  Rule 8: MEP insulation dimensions
+        // ------------------------------------------------------------------ //
+        private RuleViolation CheckMEPInsulation(
+            Document doc, Element elem, OntologyRule rule)
+        {
+            Parameter thicknessParam = elem.get_Parameter(
+                BuiltInParameter.RBS_INSULATION_THICKNESS);
+            if (thicknessParam == null || thicknessParam.StorageType != StorageType.Double)
+                return null;
+
+            double actualMm = FeetToMm(thicknessParam.AsDouble());
+
+            double requiredMm = ResolveDoubleParameter(elem, doc, ParamInsulationThickness, 0);
+            if (requiredMm <= 0) return null;
+
+            if (actualMm < requiredMm)
+            {
+                return new RuleViolation
+                {
+                    Rule = rule,
+                    ElementId = elem.Id,
+                    ElementDescription = $"Insulation '{GetElementName(elem)}' (ID {elem.Id.IntegerValue})",
+                    ViolationDetail =
+                        $"Insulation thickness {actualMm:F0} mm is below the minimum required " +
+                        $"{requiredMm:F0} mm specified in the BIM Execution Plan."
+                };
+            }
+            return null;
+        }
+
+        // ------------------------------------------------------------------ //
+        //  Rule 9: HVAC and fire protection co-presence (document-level proxy)
+        // ------------------------------------------------------------------ //
+        private List<RuleViolation> CheckHVACFireProtectionCoPresence(Document doc)
+        {
+            var violations = new List<RuleViolation>();
+
+            if (!OntologyLoader.Rules.TryGetValue(
+                "Rule_HVACFireProtectionCoPresence", out OntologyRule rule))
+                return violations;
+
+            // Collect levels that have HVAC ductwork
+            var ductCollector = new FilteredElementCollector(doc)
+                .OfCategory(BuiltInCategory.OST_DuctCurves)
+                .WhereElementIsNotElementType()
+                .ToElements();
+
+            var levelsWithHVAC = new HashSet<ElementId>();
+            foreach (Element duct in ductCollector)
+            {
+                Parameter levelParam = duct.get_Parameter(BuiltInParameter.RBS_START_LEVEL_PARAM)
+                                    ?? duct.get_Parameter(BuiltInParameter.INSTANCE_REFERENCE_LEVEL_PARAM);
+                if (levelParam != null && levelParam.StorageType == StorageType.ElementId)
+                    levelsWithHVAC.Add(levelParam.AsElementId());
+            }
+
+            if (levelsWithHVAC.Count == 0) return violations;
+
+            // Collect levels that have fire protection elements
+            var fireCategories = new List<BuiltInCategory>
+            {
+                BuiltInCategory.OST_Sprinklers,
+                BuiltInCategory.OST_FireAlarmDevices
+            };
+
+            var levelsWithFire = new HashSet<ElementId>();
+            foreach (BuiltInCategory cat in fireCategories)
+            {
+                try
+                {
+                    var elements = new FilteredElementCollector(doc)
+                        .OfCategory(cat)
+                        .WhereElementIsNotElementType()
+                        .ToElements();
+
+                    foreach (Element e in elements)
+                    {
+                        Parameter levelParam = e.get_Parameter(BuiltInParameter.INSTANCE_REFERENCE_LEVEL_PARAM);
+                        if (levelParam != null && levelParam.StorageType == StorageType.ElementId)
+                            levelsWithFire.Add(levelParam.AsElementId());
+                    }
+                }
+                catch { }
+            }
+
+            // Report levels with HVAC but no fire protection
+            foreach (ElementId levelId in levelsWithHVAC)
+            {
+                if (!levelsWithFire.Contains(levelId))
+                {
+                    Element level = doc.GetElement(levelId);
+                    string levelName = level != null ? GetElementName(level) : levelId.ToString();
+
+                    violations.Add(new RuleViolation
+                    {
+                        Rule = rule,
+                        ElementId = levelId,
+                        ElementDescription = $"Level '{levelName}'",
+                        ViolationDetail =
+                            $"Level '{levelName}' contains HVAC ductwork but no fire protection " +
+                            "elements. HVAC and fire protection systems should be coordinated concurrently."
+                    });
+                }
+            }
+
+            return violations;
         }
 
         // ------------------------------------------------------------------ //
@@ -331,8 +578,6 @@ namespace ClashAvoidancePlugin.Engine
         private List<string> GetApplicableRuleIds(Element elem)
         {
             var ids = new List<string>();
-
-            // Look up by element's built-in category
             if (elem.Category == null) return ids;
 
             BuiltInCategory bic = (BuiltInCategory)(int)elem.Category.Id.IntegerValue;
@@ -343,21 +588,17 @@ namespace ClashAvoidancePlugin.Engine
         }
 
         /// <summary>
-        /// Resolves a double threshold:
-        ///   1. From a shared parameter on the element instance.
-        ///   2. From a shared parameter on the ProjectInformation element.
-        ///   3. Fallback to the provided default.
+        /// Resolves a double threshold from: element parameter → project info → default.
+        /// Returns value in millimetres.
         /// </summary>
         private double ResolveDoubleParameter(
             Element elem, Document doc,
             string paramName, double defaultMm)
         {
-            // 1. Instance parameter
             Parameter p = elem.LookupParameter(paramName);
             if (p != null && p.StorageType == StorageType.Double && p.AsDouble() > 0)
-                return p.AsDouble() * 304.8;
+                return FeetToMm(p.AsDouble());
 
-            // 2. Project Information
             try
             {
                 ProjectInfo projInfo = doc.ProjectInformation;
@@ -365,12 +606,11 @@ namespace ClashAvoidancePlugin.Engine
                 {
                     Parameter pp = projInfo.LookupParameter(paramName);
                     if (pp != null && pp.StorageType == StorageType.Double && pp.AsDouble() > 0)
-                        return pp.AsDouble() * 304.8;
+                        return FeetToMm(pp.AsDouble());
                 }
             }
-            catch { /* ProjectInfo not available in all contexts */ }
+            catch { }
 
-            // 3. Default
             return defaultMm;
         }
 
